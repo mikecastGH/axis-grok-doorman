@@ -1,0 +1,26 @@
+# secrets
+.env
+.env.*
+!config.example.env
+*.pem
+*.key
+secrets/
+
+# python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+*.egg-info/
+build/
+dist/
+
+# runtime
+*.log
+logs/
+simulate_out/
+.DS_Store
+
+# audio captures from --simulate
+*.wav
