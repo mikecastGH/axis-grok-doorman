@@ -40,6 +40,7 @@ class CallEvent:
     reason: Optional[str] = None  # Initiated | NoAnswer | AcceptedByRemote | ... (change events)
     call_id: Optional[str] = None
     topic: str = ""
+    direction: Optional[str] = None  # Outgoing (the doorbell ringing out) | Incoming (e.g. the VMS opening a preview)
 
 
 def _norm(value: Optional[str]) -> str:
@@ -93,6 +94,7 @@ def parse_notification(message: Union[str, bytes, Dict[str, Any]]) -> Optional[C
         reason=items.get("reason"),
         call_id=items.get("callid"),
         topic=topic,
+        direction=items.get("calldirection"),
     )
 
 
@@ -157,6 +159,11 @@ class CallStateMachine:
                 self.state = CallState.IDLE
             return False
         # StateChange
+        if _norm(ev.direction) == "incoming":
+            # Incoming calls are the VMS (e.g. AXIS Camera Station) opening live preview/audio streams
+            # while the bell rings. They are not a person answering the doorbell's outgoing call.
+            log.debug("ignoring incoming %s event (%s)", ev.reason, ev.call_id)
+            return False
         if reason == "initiated":
             self._start_call(ev.call_id)
         elif reason in _ANSWERED:

@@ -164,3 +164,24 @@ def test_state_vs_statechange_topics_are_distinguished():
 ])
 def test_unrelated_messages_are_ignored(bad):
     assert parse_notification(bad) is None
+
+
+def test_vms_preview_streams_do_not_count_as_answered():
+    """Real I8116-E sequence (2026-12-14): the NVR's VMS opens Incoming preview calls while the bell rings."""
+    m = CallStateMachine()
+    def ch(reason, cid, direction):
+        return CallEvent(kind="change", reason=reason, call_id=cid, direction=direction)
+    assert m.feed(CallEvent(kind="state", call_state="Calling")) is False
+    assert m.feed(ch("Initiated", "Out-10", "Outgoing")) is False
+    for cid in ("In-11", "In-12", "In-13", "In-14"):
+        assert m.feed(ch("AcceptedByDevice", cid, "Incoming")) is False
+    assert m.feed(CallEvent(kind="state", call_state="Idle")) is False
+    assert m.feed(ch("NoAnswer", "Out-10", "Outgoing")) is True
+
+
+def test_parse_reads_call_direction():
+    msg = {"method": "events:notify", "params": {"notification": {"topic": "tnsaxis:Call/StateChange",
+           "message": {"data": {"CallDirection": "Incoming", "Reason": "AcceptedByDevice", "CallId": "In-11"}}}}}
+    ev = parse_notification(msg)
+    assert ev.direction == "Incoming" and ev.reason == "AcceptedByDevice"
+
