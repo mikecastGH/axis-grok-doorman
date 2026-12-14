@@ -70,12 +70,15 @@ async def run_live(cfg: Config) -> int:
     )
     stop = asyncio.Event()
     _install_stop(asyncio.get_running_loop(), stop)
-    log.info("listening to %s for NoAnswer%s", cfg.intercom_host, " (DRY RUN)" if cfg.dry_run else "")
+    log.info("listening to %s for NoAnswer%s%s", cfg.intercom_host,
+             " or %ss of unanswered ringing" % cfg.pickup_after_seconds if cfg.pickup_after_seconds else "",
+             " (DRY RUN)" if cfg.dry_run else "")
     listener_task = asyncio.create_task(_listener(cfg).run(doorman.on_message, stop))
     await stop.wait()
     log.info("shutting down")
     listener_task.cancel()
     await asyncio.gather(listener_task, return_exceptions=True)
+    await doorman.close()
     await doorman.wait_idle()
     return 0
 

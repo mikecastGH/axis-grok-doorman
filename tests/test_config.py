@@ -168,3 +168,16 @@ def test_render_prompt_leaves_other_braces_alone():
     from bridge.config import render_prompt
     assert render_prompt("Hi {ALIAS}, keep {braces} and {{json}}", "Jon") == "Hi Jon, keep {braces} and {{json}}"
     assert "{ALIAS}" in (ROOT / "prompts" / "doorman.md").read_text()  # template keeps the placeholder
+
+
+def test_pickup_after_seconds_defaults_off_and_parses():
+    assert load_config(env={}).pickup_after_seconds == 0
+    assert load_config(env={"PICKUP_AFTER_SECONDS": "30"}).pickup_after_seconds == 30
+    assert load_config(env={"PICKUP_AFTER_SECONDS": " 0 "}).pickup_after_seconds == 0
+    assert load_config(env={"PICKUP_AFTER_SECONDS": "5"}).pickup_after_seconds == 5
+
+
+@pytest.mark.parametrize("bad", ["4", "1", "-3", "soon", "2.5"])
+def test_pickup_after_seconds_rejects_bad_values(bad):
+    with pytest.raises(ConfigError):
+        load_config(env={"PICKUP_AFTER_SECONDS": bad})

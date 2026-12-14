@@ -6,6 +6,10 @@ The one rule this module exists to enforce:
 
 While the call is Ringing, Active (Mike answered on his iPhone or in AXIS Camera Station) or ended any
 other way, nothing happens. AXIS Camera Station's own ring is never touched: we only listen.
+
+Optional early pickup (PICKUP_AFTER_SECONDS > 0): if an outgoing call has rung that long without being
+answered, tick() fires the same trigger instead of waiting for the VMS to give up and report NoAnswer. The
+state machine only keeps a deadline; whoever owns the event loop (Doorman) calls tick() when it passes.
 """
 
 from __future__ import annotations
@@ -105,8 +109,16 @@ _ENDED = {"terminated", "busy", "failed", "denied"}
 class CallStateMachine:
     """Decides when Grok should pick up. feed() returns True exactly when it should."""
 
-    def __init__(self, cooldown_seconds: float = 60.0, clock: Callable[[], float] = time.monotonic):
+    def __init__(
+        self,
+        cooldown_seconds: float = 60.0,
+        clock: Callable[[], float] = time.monotonic,
+        pickup_after_seconds: float = 0.0,
+    ):
         self.cooldown_seconds = cooldown_seconds
+        self.pickup_after_seconds = pickup_after_seconds
+        self.pickup_deadline: Optional[float] = None  # clock() time at which tick() should fire; None = no timer
+        self._picked_up_id: Optional[str] = None  # call we already answered early; its later NoAnswer is a duplicate
         self._clock = clock
         self.state = CallState.IDLE
         self.triggers = 0
@@ -119,6 +131,7 @@ class CallStateMachine:
     # -- session guard: our own audio streams make the intercom emit call events; ignore them --
     def begin_session(self) -> None:
         self._suppressed = True
+        self.pickup_deadline = None
 
     def end_session(self) -> None:
         self._suppressed = False
@@ -131,13 +144,22 @@ class CallStateMachine:
         return self._clock() < self._cooldown_until
 
     def _start_call(self, call_id: Optional[str]) -> None:
-        if self.state in (CallState.IDLE, CallState.NO_ANSWER) or (call_id and call_id != self._call_id):
+        fresh = self.state in (CallState.IDLE, CallState.NO_ANSWER)
+        if fresh or (call_id and call_id != self._call_id):
             self._answered = False
+        # Arm the early-pickup timer once per ring (a State/Initiated pair for one call must not restart it).
+        new_ring = fresh or bool(call_id and self._call_id and call_id != self._call_id)
+        if new_ring and self.pickup_after_seconds > 0 and not self._answered:
+            self.pickup_deadline = self._clock() + self.pickup_after_seconds
         self.state = CallState.RINGING
         self._call_id = call_id or self._call_id
 
+    def _cancel_pickup(self) -> None:
+        self.pickup_deadline = None
+
     def _mark_answered(self, call_id: Optional[str]) -> None:
         self._answered = True
+        self._cancel_pickup()
         if call_id:
             self._answered_ids.add(call_id)
             if len(self._answered_ids) > 200:
@@ -146,7 +168,12 @@ class CallStateMachine:
 
     def feed(self, ev: CallEvent) -> bool:
         if self._suppressed:
-            log.debug("ignoring %s event during an active Doorman session", ev.kind)
+            if _norm(ev.direction) != "incoming" and (
+                _norm(ev.reason) in _ANSWERED or (ev.kind == "state" and _norm(ev.call_state) == "active")
+            ):
+                log.info("call reported answered (%s) during a Doorman session; not interrupting", ev.reason or ev.call_state)
+            else:
+                log.debug("ignoring %s event during an active Doorman session", ev.kind)
             return False
         call_state = _norm(ev.call_state)
         reason = _norm(ev.reason)
@@ -157,6 +184,7 @@ class CallStateMachine:
                 self._mark_answered(ev.call_id)
             elif call_state == "idle":
                 self.state = CallState.IDLE
+                self._cancel_pickup()
             return False
         # StateChange
         if _norm(ev.direction) == "incoming":
@@ -172,9 +200,28 @@ class CallStateMachine:
             return self._no_answer(ev)
         elif reason in _ENDED:
             self.state = CallState.IDLE
+            self._cancel_pickup()
         return False
 
+    def tick(self) -> bool:
+        """Early pickup: True exactly once when the ring has gone unanswered for pickup_after_seconds."""
+        if self._suppressed or self.pickup_deadline is None or self._clock() < self.pickup_deadline:
+            return False
+        self.pickup_deadline = None
+        if self._answered or self.state != CallState.RINGING or self.in_cooldown:
+            return False
+        log.info("call has rung %ss unanswered: picking up early", self.pickup_after_seconds)
+        self._picked_up_id = self._call_id
+        self.state = CallState.NO_ANSWER
+        self._cooldown_until = self._clock() + self.cooldown_seconds
+        self.triggers += 1
+        return True
+
     def _no_answer(self, ev: CallEvent) -> bool:
+        self._cancel_pickup()
+        if self._picked_up_id and ev.call_id and ev.call_id == self._picked_up_id:
+            log.info("NoAnswer ignored: this call was already picked up early")
+            return False
         if self._answered or self.state == CallState.ACTIVE or (ev.call_id and ev.call_id in self._answered_ids):
             log.info("NoAnswer ignored: the call was answered")
             self.state = CallState.IDLE

@@ -81,6 +81,7 @@ depending on it.
 1. `Initiated` / `Calling` open a call and remember its id.
 2. `AcceptedByRemote`, `AcceptedByDevice`, or `Active` mark that call answered. It can never trigger afterwards, even if a later `NoAnswer` arrives for the same id.
 3. `NoAnswer` on an unanswered call triggers the bridge, unless a cooldown (default 60 s) is running or a session is active.
+3b. Optional early pickup (PICKUP_AFTER_SECONDS > 0): a new outgoing ring sets a deadline. Doorman sleeps until it and calls `tick()`, which triggers if the call is still unanswered. Answers, Terminated and Idle clear the deadline. The later NoAnswer for the same call id is ignored. Incoming (VMS preview) events never count as an answer.
 4. `begin_session()` and `end_session()` suppress events for the length of the Grok conversation plus the cooldown. This is essential: opening the mic and speaker streams can create a new device call, and the bridge must not answer its own call.
 
 ## 4. VAPIX audio

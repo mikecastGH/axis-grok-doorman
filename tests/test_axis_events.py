@@ -185,3 +185,123 @@ def test_parse_reads_call_direction():
     ev = parse_notification(msg)
     assert ev.direction == "Incoming" and ev.reason == "AcceptedByDevice"
 
+
+# ------------------------------------------------------------------ early pickup (PICKUP_AFTER_SECONDS)
+
+def pickup_machine(clock, after=30.0):
+    return CallStateMachine(cooldown_seconds=60, clock=clock, pickup_after_seconds=after)
+
+
+def vms_ring(m, cid="Out-10"):
+    assert m.feed(state("Calling", None)) is False
+    assert m.feed(CallEvent(kind="change", reason="Initiated", call_id=cid, direction="Outgoing")) is False
+
+
+def test_pickup_disabled_by_default_has_no_deadline(clock):
+    m = CallStateMachine(clock=clock)
+    vms_ring(m)
+    assert m.pickup_deadline is None
+    clock.t += 500
+    assert m.tick() is False
+
+
+def test_unanswered_ring_triggers_at_the_deadline_not_before(clock):
+    m = pickup_machine(clock)
+    vms_ring(m)  # State Calling then Initiated must not arm (or restart) the timer twice
+    assert m.pickup_deadline == pytest.approx(1030.0)
+    clock.t += 29.9
+    assert m.tick() is False
+    clock.t += 0.2
+    assert m.tick() is True and m.triggers == 1
+    assert m.tick() is False  # fires once
+
+
+def test_vms_preview_streams_do_not_cancel_or_restart_the_timer(clock):
+    m = pickup_machine(clock)
+    vms_ring(m)
+    clock.t += 5
+    for cid in ("In-11", "In-12"):
+        m.feed(CallEvent(kind="change", reason="AcceptedByDevice", call_id=cid, direction="Incoming"))
+    assert m.pickup_deadline == pytest.approx(1030.0)
+    clock.t += 26
+    assert m.tick() is True
+
+
+@pytest.mark.parametrize("ending", [
+    [change("AcceptedByRemote", "Out-10")],
+    [change("AcceptedByDevice", "Out-10")],
+    [state("Active", "Out-10")],
+    [change("Terminated", "Out-10")],
+    [state("Idle", "Out-10")],
+])
+def test_answered_or_ended_calls_cancel_the_timer(clock, ending):
+    m = pickup_machine(clock)
+    vms_ring(m)
+    clock.t += 10
+    for ev in ending:
+        m.feed(ev)
+    assert m.pickup_deadline is None
+    clock.t += 100
+    assert m.tick() is False and m.triggers == 0
+
+
+def test_noanswer_before_the_timer_still_triggers_and_cancels_it(clock):
+    m = pickup_machine(clock, after=60)
+    vms_ring(m)
+    clock.t += 20
+    assert m.feed(CallEvent(kind="change", reason="NoAnswer", call_id="Out-10", direction="Outgoing")) is True
+    assert m.pickup_deadline is None and m.triggers == 1
+    clock.t += 100
+    assert m.tick() is False and m.triggers == 1
+
+
+def test_late_noanswer_after_early_pickup_is_not_a_second_trigger(clock):
+    m = pickup_machine(clock)
+    vms_ring(m)
+    clock.t += 30
+    assert m.tick() is True
+    m.begin_session()
+    clock.t += 5
+    assert m.feed(CallEvent(kind="change", reason="Initiated", call_id="In-99", direction="Incoming")) is False
+    m.end_session()  # session ended well before the VMS gave up
+    clock.t += 25  # still inside the cooldown ... and the id matches anyway
+    assert m.feed(CallEvent(kind="change", reason="NoAnswer", call_id="Out-10", direction="Outgoing")) is False
+    clock.t += 500  # even long after the cooldown, the same call id never triggers twice
+    assert m.feed(CallEvent(kind="change", reason="NoAnswer", call_id="Out-10", direction="Outgoing")) is False
+    assert m.triggers == 1
+
+
+def test_a_new_ring_after_a_picked_up_one_arms_the_timer_again(clock):
+    m = pickup_machine(clock)
+    vms_ring(m)
+    clock.t += 30
+    assert m.tick() is True
+    m.begin_session(); m.end_session()
+    clock.t += 120  # past the cooldown
+    m.feed(state("Idle", None))
+    vms_ring(m, "Out-20")
+    assert m.pickup_deadline == pytest.approx(clock.t + 30)
+    clock.t += 30
+    assert m.tick() is True and m.triggers == 2
+
+
+def test_tick_is_ignored_during_a_session_and_during_cooldown(clock):
+    m = pickup_machine(clock)
+    vms_ring(m)
+    clock.t += 30
+    m.begin_session()
+    assert m.tick() is False
+    m.end_session()
+    assert m.tick() is False  # deadline was cleared by begin_session
+
+
+def test_a_human_answer_during_a_session_is_only_logged(clock, caplog):
+    import logging
+    m = pickup_machine(clock)
+    vms_ring(m)
+    clock.t += 30
+    assert m.tick() is True
+    m.begin_session()
+    with caplog.at_level(logging.INFO, logger="doorman.events"):
+        assert m.feed(CallEvent(kind="change", reason="AcceptedByRemote", call_id="Out-10", direction="Outgoing")) is False
+    assert "answered" in caplog.text

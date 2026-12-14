@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 from datetime import datetime, timezone
 from typing import Any, Awaitable, Callable, Dict, Optional
 
@@ -27,9 +28,16 @@ class Doorman:
         grok_factory: Callable[[Config, Any, Any], GrokVoiceSession] = lambda cfg, mic, spk: GrokVoiceSession(cfg, mic, spk),
         poster: Optional[Poster] = None,
         machine: Optional[CallStateMachine] = None,
+        clock: Callable[[], float] = time.monotonic,
+        sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
     ):
         self.cfg = cfg
-        self.machine = machine or CallStateMachine(cooldown_seconds=cfg.cooldown_seconds)
+        self.machine = machine or CallStateMachine(
+            cooldown_seconds=cfg.cooldown_seconds, clock=clock, pickup_after_seconds=cfg.pickup_after_seconds,
+        )
+        self._clock = clock
+        self._sleep = sleep
+        self._watcher: Optional["asyncio.Task[None]"] = None
         self._mic_factory = mic_factory
         self._speaker_factory = speaker_factory
         self._grok_factory = grok_factory
@@ -49,19 +57,47 @@ class Doorman:
         return self.on_event(event) if event else False
 
     def on_event(self, event: CallEvent) -> bool:
-        if not self.machine.feed(event):
-            return False
-        task = asyncio.ensure_future(self.handle_no_answer())
+        fired = self.machine.feed(event)
+        if fired:
+            self._launch("NoAnswer")
+        self._ensure_watcher()
+        return fired
+
+    def _launch(self, reason: str) -> None:
+        task = asyncio.ensure_future(self.handle_no_answer(reason))
         self._tasks.add(task)
         task.add_done_callback(self._tasks.discard)
-        return True
+
+    # -- early pickup: one small task sleeps until the machine's deadline, then asks it to tick() --
+    def _ensure_watcher(self) -> None:
+        if self.machine.pickup_deadline is None or (self._watcher is not None and not self._watcher.done()):
+            return
+        self._watcher = asyncio.ensure_future(self._watch_pickup())
+
+    async def _watch_pickup(self) -> None:
+        while True:
+            deadline = self.machine.pickup_deadline  # re-read: a new ring or an answer may have moved/cleared it
+            if deadline is None:
+                return
+            remaining = deadline - self._clock()
+            if remaining > 0:
+                await self._sleep(remaining)
+                continue
+            if self.machine.tick():
+                self._launch("Early pickup (%ss unanswered)" % self.cfg.pickup_after_seconds)
+            return
+
+    async def close(self) -> None:
+        if self._watcher is not None and not self._watcher.done():
+            self._watcher.cancel()
+            await asyncio.gather(self._watcher, return_exceptions=True)
 
     async def wait_idle(self) -> None:
         while self._tasks:
             await asyncio.gather(*list(self._tasks), return_exceptions=True)
 
     # -- the visit --
-    async def handle_no_answer(self) -> Optional[CallResult]:
+    async def handle_no_answer(self, reason: str = "NoAnswer") -> Optional[CallResult]:
         if self.busy:
             return None
         self.busy = True
@@ -69,9 +105,9 @@ class Doorman:
         speaker = mic = None
         try:
             if self.cfg.dry_run:
-                log.warning("DRY RUN: NoAnswer detected, so Grok WOULD answer the door now (no audio opened)")
+                log.warning("DRY RUN: %s detected, so Grok WOULD answer the door now (no audio opened)", reason)
                 return None
-            log.info("NoAnswer: Grok is answering the door")
+            log.info("%s: Grok is answering the door", reason)
             self.sessions += 1
             result = await self._converse()
             self.last_result = result

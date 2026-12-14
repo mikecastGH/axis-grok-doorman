@@ -15,6 +15,7 @@ DEFAULT_PROMPT_PATH = REPO_ROOT / "prompts" / "doorman.md"
 DEFAULT_TOPICS = ("tnsaxis:Call/State", "tnsaxis:Call/StateChange")
 DEFAULT_ALIAS = "Rick"
 ALIAS_PLACEHOLDER = "{ALIAS}"
+MIN_PICKUP_SECONDS = 5
 
 _TRUE = {"1", "true", "yes", "on", "y"}
 _FALSE = {"0", "false", "no", "off", "n", ""}
@@ -44,6 +45,14 @@ def parse_int(name: str, value: Optional[str], default: int, minimum: int = 0) -
         raise ConfigError("%s must be an integer, got %r" % (name, value))
     if n < minimum:
         raise ConfigError("%s must be >= %d, got %d" % (name, minimum, n))
+    return n
+
+
+def parse_pickup(value: Optional[str]) -> int:
+    """PICKUP_AFTER_SECONDS: 0 (or unset) disables early pickup; otherwise at least 5 seconds."""
+    n = parse_int("PICKUP_AFTER_SECONDS", value, 0, 0)
+    if 0 < n < MIN_PICKUP_SECONDS:
+        raise ConfigError("PICKUP_AFTER_SECONDS must be 0 (off) or >= %d, got %d" % (MIN_PICKUP_SECONDS, n))
     return n
 
 
@@ -97,6 +106,7 @@ class Config:
     max_call_seconds: int = 120
     idle_timeout_ms: int = 15000
     cooldown_seconds: int = 60
+    pickup_after_seconds: int = 0  # 0 = off: answer only on NoAnswer; N>0 = answer after N s of unanswered ringing
     mic_gate_while_speaking: bool = False
     dry_run: bool = False
     doorman_alias: str = DEFAULT_ALIAS
@@ -160,6 +170,7 @@ def load_config(
         max_call_seconds=parse_int("MAX_CALL_SECONDS", values.get("MAX_CALL_SECONDS"), 120, 10),
         idle_timeout_ms=parse_int("IDLE_TIMEOUT_MS", values.get("IDLE_TIMEOUT_MS"), 15000, 1000),
         cooldown_seconds=parse_int("COOLDOWN_SECONDS", values.get("COOLDOWN_SECONDS"), 60, 0),
+        pickup_after_seconds=parse_pickup(values.get("PICKUP_AFTER_SECONDS")),
         mic_gate_while_speaking=parse_bool(values.get("MIC_GATE_WHILE_SPEAKING"), False),
         dry_run=parse_bool(values.get("DRY_RUN"), False),
         doorman_alias=alias,

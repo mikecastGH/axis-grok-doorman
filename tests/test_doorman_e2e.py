@@ -184,3 +184,99 @@ async def test_simulation_no_answer(cfg, tmp_path):
 async def test_simulation_answered_leaves_grok_silent(cfg, tmp_path):
     out = await run_simulation(cfg, "answered", out_dir=tmp_path)
     assert out["grok_answered"] is False and out["payload"] is None
+
+
+# ------------------------------------------------------------------ early pickup (PICKUP_AFTER_SECONDS)
+
+class FakeTime:
+    """A clock plus a sleep() that advances it, so a 30 s ring takes no real time."""
+
+    def __init__(self):
+        self.t = 1000.0
+
+    def __call__(self):
+        return self.t
+
+    async def sleep(self, s):
+        self.t += s
+        await asyncio.sleep(0)
+
+
+def pickup_rig(cfg, **cfg_overrides):
+    from dataclasses import replace
+    rig = Rig(replace(cfg, pickup_after_seconds=30, **cfg_overrides))
+    ft = FakeTime()
+    rig.doorman = Doorman(
+        rig.cfg, mic_factory=lambda: FakeMic(), speaker_factory=lambda: rig.speaker,
+        grok_factory=lambda c, mic, spk: (setattr(rig, "groks", rig.groks + 1) or GrokVoiceSession(
+            c, mic, spk, connect=rig.connect, sleep=lambda s: asyncio.sleep(s / 1000))),
+        poster=rig.doorman._poster, clock=ft, sleep=ft.sleep,
+    )
+    return rig, ft
+
+
+def out(r, cid="Out-10"):
+    return CallEvent(kind="change", reason=r, call_id=cid, direction="Outgoing")
+
+
+def preview(cid):
+    return CallEvent(kind="change", reason="AcceptedByDevice", call_id=cid, direction="Incoming")
+
+
+async def test_unanswered_ring_is_picked_up_after_the_timeout_and_the_late_noanswer_is_ignored(cfg):
+    rig, ft = pickup_rig(cfg)
+    d = rig.doorman
+    d.on_event(state("Calling", None))
+    d.on_event(out("Initiated"))
+    for cid in ("In-11", "In-12"):
+        d.on_event(preview(cid))
+    assert rig.groks == 0
+    await d.wait_idle()  # nothing yet
+    await asyncio.sleep(0.05)
+    await d.wait_idle()
+    assert rig.groks == 1 and len(rig.posted) == 1  # fake sleep jumped 30 s; Grok answered
+    assert rig.posted[0]["visitor_message"]["visitor_name"] == "Sam"
+    ft.t += 30  # the VMS finally gives up
+    d.on_event(out("NoAnswer"))
+    d.on_event(state("Idle", None))
+    await d.wait_idle()
+    assert rig.groks == 1 and len(rig.posted) == 1
+    await d.close()
+
+
+async def test_answering_before_the_timeout_prevents_early_pickup(cfg):
+    rig, ft = pickup_rig(cfg)
+    d = rig.doorman
+    d.on_event(state("Calling", None))
+    d.on_event(out("Initiated"))
+    d.on_event(out("AcceptedByRemote"))  # Mike picked up his phone
+    d.on_event(state("Active", None))
+    await asyncio.sleep(0.05)
+    await d.wait_idle()
+    assert rig.groks == 0 and rig.posted == []
+    await d.close()
+
+
+async def test_early_pickup_in_dry_run_opens_nothing(cfg):
+    rig, ft = pickup_rig(cfg, dry_run=True)
+    d = rig.doorman
+    d.on_event(state("Calling", None))
+    d.on_event(out("Initiated"))
+    await asyncio.sleep(0.05)
+    await d.wait_idle()
+    assert d.machine.triggers == 1
+    assert rig.groks == 0 and not rig.speaker.started and rig.posted == []
+    await d.close()
+
+
+async def test_noanswer_still_works_when_it_arrives_before_the_timeout(cfg):
+    rig, ft = pickup_rig(cfg)
+    d = rig.doorman
+    d.on_event(state("Calling", None))
+    d.on_event(out("Initiated"))
+    d.on_event(out("NoAnswer"))
+    await d.wait_idle()
+    await asyncio.sleep(0.05)
+    await d.wait_idle()
+    assert rig.groks == 1  # exactly one session, not two
+    await d.close()

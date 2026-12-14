@@ -71,6 +71,17 @@ If you answer on your phone, the device reports `AcceptedByRemote` or `AcceptedB
 sees an answered call, and it never opens audio. A cooldown and a session lock stop Grok's own audio
 streams from re-triggering the bridge.
 
+### Early pickup (optional)
+
+AXIS Camera Station rings for about 60 seconds before the intercom reports NoAnswer, which is a long time for a
+visitor to wait. Set `PICKUP_AFTER_SECONDS=30` (0 = off, the default; otherwise 5 or more) and the doorman answers
+once an outgoing call has rung that long without being answered. Answering on your phone, or the call ending, before the
+timer fires cancels it, and the later NoAnswer for the same call does not start a second session.
+
+Caveat: the early pickup does not hang up your phone. It keeps ringing until the VMS timeout, and if you answer it
+while the doorman is already on the call, you and the doorman are both on the line. The bridge only logs that case
+and does not interrupt the call. With `--dry-run` the timer logs "WOULD answer" and opens nothing.
+
 ## Security guardrails
 
 - **No door control.** The tool surface is a single function, `log_visitor_message`. There is no relay, lock, or DTMF code path, and the prompt forbids it.
@@ -142,7 +153,7 @@ with backoff and a fresh timestamp. Other 4xx responses are not retried.
 ## Configuration
 
 See `config.example.env` for every option. Highlights: `GROK_VOICE` (default `rex`), `MAX_CALL_SECONDS`,
-`IDLE_TIMEOUT_MS`, `COOLDOWN_SECONDS`, `MIC_GATE_WHILE_SPEAKING` (echo fallback), and `AXIS_VERIFY_TLS`
+`IDLE_TIMEOUT_MS`, `PICKUP_AFTER_SECONDS` (early pickup), `COOLDOWN_SECONDS`, `MIC_GATE_WHILE_SPEAKING` (echo fallback), and `AXIS_VERIFY_TLS`
 (the intercom's certificate is self-signed by default). The persona and rules live in `prompts/doorman.md`.
 
 ## Project layout
