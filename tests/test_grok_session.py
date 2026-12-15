@@ -19,7 +19,20 @@ ENV = {"XAI_API_KEY": "xai-test-key", "AXIS_INTERCOM_PASS": "pw", "AXIS_INTERCOM
 
 @pytest.fixture
 def cfg():
-    return load_config(env=ENV)
+    # idle timeout is scaled down 1000x by fast_sleep(), so 120 s -> 120 ms: longer than the mock visitor's reply time
+    return load_config(env={**ENV, "IDLE_TIMEOUT_MS": "120000"})
+
+
+def cue_texts(events):
+    """Text of every 'Door system:' cue the bridge injected as a user message."""
+    out = []
+    for e in events:
+        if e.get("type") == "conversation.item.create" and e["item"].get("type") == "message":
+            assert e["item"]["role"] == "user"  # a user-role item is what makes Grok take a turn
+            text = e["item"]["content"][0]["text"]
+            assert text.startswith("Door system: ")
+            out.append(text)
+    return out
 
 
 def fast_sleep(scale=1000.0):
@@ -45,7 +58,8 @@ def test_session_update_configures_rex_pcmu_server_vad_and_tool(cfg):
     assert s["audio"]["input"]["format"] == {"type": "audio/pcmu"}
     assert s["audio"]["output"]["format"] == {"type": "audio/pcmu"}
     assert "rate" not in s["audio"]["input"]["format"]  # mu-law is always 8 kHz
-    assert s["turn_detection"] == {"type": "server_vad", "idle_timeout_ms": 15000}
+    # only documented turn_detection fields: the server's own idle re-engagement is off (the bridge handles silence)
+    assert s["turn_detection"] == {"type": "server_vad"}
     assert s["tools"] == [LOG_VISITOR_MESSAGE_TOOL]
     tool = s["tools"][0]
     assert tool["type"] == "function" and tool["name"] == "log_visitor_message"
@@ -63,10 +77,9 @@ def test_session_update_carries_the_guardrail_prompt(cfg):
     assert "<!--" not in text  # the authoring comment is stripped
 
 
-def test_voice_and_idle_timeout_follow_config():
-    c = load_config(env={**ENV, "GROK_VOICE": "Ara", "IDLE_TIMEOUT_MS": "9000"})
-    s = build_session_update(c)["session"]
-    assert s["voice"] == "ara" and s["turn_detection"]["idle_timeout_ms"] == 9000
+def test_voice_follows_config():
+    c = load_config(env={**ENV, "GROK_VOICE": "Ara"})
+    assert build_session_update(c)["session"]["voice"] == "ara"
 
 
 # ------------------------------------------------------------------ full visits
@@ -111,9 +124,10 @@ async def test_goodbye_requested_when_tool_arrives_without_spoken_goodbye(cfg):
     connect = mock_connect(farewell_audio_in_tool_response=False)
     session, speaker = make(cfg, connect)
     result = await asyncio.wait_for(session.run(), timeout=10)
-    creates = connect.holder["conn"].of_type("response.create")
-    assert len(creates) == 2
-    assert "goodbye" in creates[1]["response"]["instructions"].lower()
+    conn = connect.holder["conn"]
+    assert len(conn.of_type("response.create")) == 2
+    assert all("response" not in c for c in conn.of_type("response.create"))  # cues are text items, not instructions
+    assert "goodbye" in cue_texts(conn.received)[0].lower()
     assert result.end_reason == "completed"
     assert len(speaker.audio) == 4800 + 6400
 
@@ -144,7 +158,7 @@ async def test_invalid_tool_arguments_do_not_hang_up(cfg):
 
 async def test_silent_visitor_ends_after_a_few_unanswered_prompts(cfg):
     connect = mock_connect(visitor_silent=True)
-    session, _ = make(cfg, connect, mic=FakeMic(frames=2000))
+    session, _ = make(replace(cfg, idle_timeout_ms=15000), connect, mic=FakeMic(frames=2000))
     result = await asyncio.wait_for(session.run(), timeout=10)
     assert result.end_reason == "no_response"
     assert result.visitor_message is None
@@ -157,7 +171,7 @@ async def test_max_call_seconds_asks_for_wrap_up_then_ends(cfg):
     result = await asyncio.wait_for(session.run(), timeout=10)
     creates = connect.holder["conn"].of_type("response.create")
     assert result.end_reason == "max_duration"
-    assert any("wrap up" in c.get("response", {}).get("instructions", "").lower() for c in creates)
+    assert any("wrap up" in c.lower() for c in cue_texts(connect.holder["conn"].received))
 
 
 async def test_auth_failure_is_reported(cfg):
@@ -252,3 +266,98 @@ async def test_custom_alias_reaches_the_session_instructions_and_mock_greeting()
     assert "{ALIAS}" not in text
     assert MockGrokConnection(alias=custom.doorman_alias).alias == "Jon"
     assert MockGrokConnection().alias == "Rick"
+
+
+# ------------------------------------------------------------------ silence handling (bridge-side nudges)
+
+async def _settle():
+    for _ in range(5):
+        await asyncio.sleep(0.005)
+
+
+def quiet_session(cfg):
+    session, speaker = make(replace(cfg, idle_timeout_ms=1000), mock_connect(), sleep=lambda s: asyncio.sleep(0))
+    session._ws = StubWS()
+    return session
+
+
+def creates_of(session):
+    """The bridge's cues (each is a user text item followed by a plain response.create)."""
+    sent = session._ws.sent
+    cues = cue_texts(sent)
+    assert len([e for e in sent if e["type"] == "response.create"]) == len(cues)
+    return cues
+
+
+async def _visitor_turn_then_reply(session):
+    await session._handle({"type": "input_audio_buffer.speech_started"})
+    await session._handle({"type": "input_audio_buffer.speech_stopped"})
+    await session._handle({"type": "response.created"})
+    await session._handle({"type": "response.done"})
+
+
+async def test_quiet_after_visitor_spoke_gets_a_checkin_that_does_not_repeat_the_greeting(cfg):
+    session = quiet_session(cfg)
+    await _visitor_turn_then_reply(session)
+    await _settle()
+    sent = creates_of(session)
+    assert len(sent) == 1
+    text = sent[0]
+    assert "gone quiet" in text and "Do not repeat your greeting" in text
+
+
+async def test_third_quiet_check_asks_to_wrap_up_and_log(cfg):
+    session = quiet_session(cfg)
+    await _visitor_turn_then_reply(session)
+    for _ in range(2):
+        await _settle()
+        await session._handle({"type": "response.created"})
+        await session._handle({"type": "response.done"})
+    await _settle()
+    texts = creates_of(session)
+    assert len(texts) == 3
+    assert "gone quiet" in texts[0] and "gone quiet" in texts[1]
+    assert "goodbye" in texts[2] and "log_visitor_message" in texts[2]
+
+
+async def test_visitor_speaking_cancels_the_silence_timer(cfg):
+    session = quiet_session(cfg)
+    session.speaker.drain = lambda timeout=0: asyncio.sleep(0.05)  # keep the timer pending
+    await session._handle({"type": "response.created"})
+    await session._handle({"type": "response.done"})
+    await session._handle({"type": "input_audio_buffer.speech_started"})
+    await asyncio.sleep(0.1)
+    assert creates_of(session) == []
+
+
+async def test_no_nudge_while_a_response_is_generating_or_visitor_is_talking(cfg):
+    session = quiet_session(cfg)
+    await session._handle({"type": "response.created"})
+    await asyncio.sleep(0.02)
+    assert creates_of(session) == []
+    await session._handle({"type": "input_audio_buffer.speech_started"})
+    await session._handle({"type": "response.done"})  # cancelled response finishing while the visitor is mid-sentence
+    await asyncio.sleep(0.02)
+    assert creates_of(session) == []
+
+
+async def test_silent_visitor_nudge_is_gentle_and_never_a_new_greeting(cfg):
+    session = quiet_session(cfg)
+    await session._handle({"type": "response.created"})
+    await session._handle({"type": "response.done"})  # the greeting finished, visitor said nothing
+    await _settle()
+    text = creates_of(session)[0]
+    assert "not said anything" in text and "leave a message for Mike" in text and "Do not repeat your greeting" in text
+
+
+async def test_idle_timeout_zero_disables_the_nudges(cfg):
+    session, _ = make(replace(cfg, idle_timeout_ms=0), mock_connect(), sleep=lambda s: asyncio.sleep(0))
+    session._ws = StubWS()
+    await session._handle({"type": "response.created"})
+    await session._handle({"type": "response.done"})
+    await _settle()
+    assert creates_of(session) == []
+
+
+async def test_session_update_never_uses_the_servers_idle_reengagement(cfg):
+    assert "idle_timeout_ms" not in build_session_update(cfg)["session"]["turn_detection"]

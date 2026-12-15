@@ -108,7 +108,7 @@ The first event is `session.update`:
 ```json
 {"type":"session.update","session":{
   "voice":"rex","instructions":"<prompts/doorman.md>",
-  "turn_detection":{"type":"server_vad","idle_timeout_ms":15000},
+  "turn_detection":{"type":"server_vad"},
   "audio":{"input":{"format":{"type":"audio/pcmu"},"transcription":{"model":"grok-transcribe","language_hint":"en"}},
            "output":{"format":{"type":"audio/pcmu"}}},
   "tools":[{"type":"function","name":"log_visitor_message","parameters":{"...":"..."}}]}}
@@ -117,7 +117,8 @@ The first event is `session.update`:
 | Direction | Event | Use |
 | --- | --- | --- |
 | client | `input_audio_buffer.append` | base64 mic frames |
-| client | `response.create` | greeting (after `session.updated`), goodbye request, wrap-up nudge |
+| client | `response.create` | greeting (after `session.updated`, on an empty conversation), and right after each cue below |
+| client | `conversation.item.create` (user text, "Door system: ...") | cue to speak again: silence check-in, goodbye request, wrap-up |
 | client | `response.cancel` | barge-in while a response is active |
 | client | `conversation.item.create` | `function_call_output` reply to the tool call |
 | server | `response.output_audio.delta` (or `response.audio.delta`) | base64 µ-law for the speaker |
@@ -132,7 +133,17 @@ Grok can deliver the call after its goodbye audio, so the bridge:
 1. validates the arguments (bad JSON is answered with an error output and the call continues);
 2. returns a `function_call_output` so the conversation stays consistent;
 3. if at least 6000 bytes (about 0.75 s) of audio already played this turn, treats that as the goodbye and hangs up after the speaker drains;
-4. otherwise asks for one short goodbye (`response.create`), then hangs up.
+4. otherwise cues one short goodbye, then hangs up.
+
+**Cues, and why they are user messages.** A bare `response.create`, or one with only `response.instructions`, is silently ignored
+once the conversation already ends on an assistant turn (checked live against the real API: no response events at all). A new
+user-role text item does trigger a turn, so every bridge-initiated utterance is a text item beginning `Door system:` followed by a
+plain `response.create`. The prompt tells Grok to follow those cues and never to treat visitor speech as one.
+
+**Silence.** The bridge, not the server's `idle_timeout_ms` (whose re-engagement turn carries no instructions), watches for a quiet
+visitor. Once Grok's audio has finished playing it waits `IDLE_TIMEOUT_MS` (default 15 s). If nobody has spoken it cues a gentle
+"Hello? I'm here..." (the call ends after three agent turns with no visitor speech). If the visitor spoke earlier it cues a fresh
+check-in, twice, then a wrap-up. Visitor speech or a new response cancels the timer.
 
 **Other end conditions.** `max_duration` (a wrap-up nudge is sent 15 s, or a quarter of the limit, earlier),
 `no_response` (three agent turns with no visitor speech), `mic_closed`, `error`, and `completed`.
@@ -154,5 +165,5 @@ These are the points that documentation cannot settle. Check each from the host 
 5. **Ring length.** The VMS timeout is 30 s by default. If you want Grok to pick up at about 20 s, lower the timeout with `axcall:SetVMSCallConfiguration` (this changes how long your phone rings, so it is a deliberate choice).
 6. **Echo.** Use full-duplex audio. If the speaker bleeds into the mic and interrupts Grok, set `MIC_GATE_WHILE_SPEAKING=true`.
 7. **Client limit.** The device may return 503 when its maximum audio client count is reached; confirm ACS and the bridge can coexist.
-8. **xAI options.** Confirm the account accepts `grok-transcribe` and that `response.cancel` and per-response instruction overrides behave as expected.
+8. **xAI options.** Confirm the account accepts `grok-transcribe` and that `response.cancel` behaves as expected. Per-response instruction overrides do not start a turn by themselves (see Cues).
 9. **xAI plan limits.** Confirm that the key you use has Voice Agent API access and enough free credit.

@@ -104,7 +104,7 @@ class Config:
     webhook_url: str = ""
     webhook_secret: str = ""
     max_call_seconds: int = 120
-    idle_timeout_ms: int = 15000
+    idle_timeout_ms: int = 15000  # silence after Grok finishes speaking before the bridge nudges the visitor
     cooldown_seconds: int = 60
     pickup_after_seconds: int = 0  # 0 = off: answer only on NoAnswer; N>0 = answer after N s of unanswered ringing
     mic_gate_while_speaking: bool = False

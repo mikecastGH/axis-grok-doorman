@@ -56,7 +56,8 @@ class Rig:
 
 @pytest.fixture
 def cfg():
-    return load_config(env={"XAI_API_KEY": "k", "AXIS_INTERCOM_PASS": "pw", "AXIS_INTERCOM_HOST": "192.0.2.10"})
+    return load_config(env={"XAI_API_KEY": "k", "AXIS_INTERCOM_PASS": "pw", "AXIS_INTERCOM_HOST": "192.0.2.10",
+                            "IDLE_TIMEOUT_MS": "120000"})  # sleeps run 1000x fast in these tests
 
 
 async def feed(doorman, events):

@@ -126,6 +126,8 @@ class MockGrokConnection:
         elif self.stage == "need_farewell":
             self._speak(rid, "Thanks so much for stopping by. Goodbye!", self.farewell_ms)
             self.stage = "closed"
+        elif self.visitor_silent:
+            self._speak(rid, "Hello? I'm here if you'd like to leave a message for Mike.", 300)
         else:
             self._speak(rid, "Okay.", 200)
         self._emit({"type": "response.done", "response": {"id": rid}})
@@ -135,13 +137,7 @@ class MockGrokConnection:
         if self.stage != "greeted":
             return
         if self.visitor_silent:
-            if self.mic_bytes - self._last_nudge >= 4000:
-                self._last_nudge = self.mic_bytes
-                rid = self._rid()
-                self._emit({"type": "response.created", "response": {"id": rid}})
-                self._speak(rid, "Hello? I'm here if you'd like to leave a message for Mike.", 300)
-                self._emit({"type": "response.done", "response": {"id": rid}})
-            return
+            return  # the bridge itself nudges a silent visitor with response.create
         if self.mic_bytes >= self.speech_after_bytes:
             self._visitor_turn()
 

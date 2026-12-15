@@ -21,6 +21,7 @@ from .config import Config
 log = logging.getLogger("doorman.grok")
 
 TOOL_NAME = "log_visitor_message"
+CUE_PREFIX = "Door system:"  # marks a text cue from the bridge (see prompts/doorman.md)
 URGENCY_LEVELS = ("low", "normal", "high")
 
 LOG_VISITOR_MESSAGE_TOOL: Dict[str, Any] = {
@@ -53,7 +54,10 @@ def build_session_update(cfg: Config) -> Dict[str, Any]:
         "session": {
             "voice": cfg.grok_voice,
             "instructions": cfg.instructions,
-            "turn_detection": {"type": "server_vad", "idle_timeout_ms": cfg.idle_timeout_ms},
+            # Server VAD handles turn-taking and barge-in. The silence nudge is done by the bridge (see _idle_watch)
+            # rather than the server's idle_timeout_ms, whose re-engagement turn has no instructions and tended to
+            # restart the greeting.
+            "turn_detection": {"type": "server_vad"},
             "audio": {
                 "input": {
                     "format": {"type": "audio/pcmu"},
@@ -140,6 +144,11 @@ class TranscriptBuffer:
         return [dict(self._items[k]) for k in self._order if self._items[k]["text"].strip()]
 
 
+def _clip(text: str, limit: int = 240) -> str:
+    text = " ".join((text or "").split())
+    return text if len(text) <= limit else text[: limit - 1] + "\u2026"
+
+
 def _utcnow() -> datetime:
     return datetime.now(timezone.utc)
 
@@ -194,10 +203,28 @@ class GrokVoiceSession:
         self._visitor_spoke = False
         self._responses_done = 0
         self._counter = 0
+        self._idle_task: Optional[asyncio.Task] = None
+        self._visitor_speaking = False
+        self._nudges = 0
+        self._wrapup_requested = False
 
     # ------------------------------------------------------------------ helpers
     async def _send(self, event: Dict[str, Any]) -> None:
         await self._ws.send(json.dumps(event))
+
+    async def _cue(self, text: str) -> None:
+        """Make Grok speak again on the bridge's initiative (silence check-in, goodbye, wrap-up).
+
+        A bare response.create, or one carrying only response.instructions, is silently ignored by the realtime API
+        when the conversation already ends on an assistant turn (verified live: no response events at all). A new
+        user-role text item is what triggers a turn, so the cue goes in as one. The prompt tells Grok that
+        messages starting with "Door system:" are cues from this bridge, not from the visitor.
+        """
+        await self._send({
+            "type": "conversation.item.create",
+            "item": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "%s %s" % (CUE_PREFIX, text)}]},
+        })
+        await self._send({"type": "response.create"})
 
     def _end(self, reason: str) -> None:
         if not self._done.is_set():
@@ -269,6 +296,7 @@ class GrokVoiceSession:
         finally:
             if self._finish_task is not None:
                 tasks.append(self._finish_task)
+            self._cancel_idle()
             for t in tasks:
                 t.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
@@ -287,13 +315,10 @@ class GrokVoiceSession:
             return
         if not self._hangup_pending:
             log.info("call is nearly at the %ss limit; asking Grok to wrap up", self.cfg.max_call_seconds)
-            await self._send({
-                "type": "response.create",
-                "response": {"instructions": (
-                    "Time is almost up. Politely wrap up now: thank the visitor, say goodbye, and call "
-                    "log_visitor_message with whatever you have collected."
-                )},
-            })
+            await self._cue(
+                "Time is almost up. Politely wrap up now: thank the visitor, say goodbye, and call "
+                "log_visitor_message with whatever you have collected."
+            )
         await self._sleep(grace)
         self._end("max_duration")
 
@@ -319,6 +344,8 @@ class GrokVoiceSession:
         elif etype == "response.created":
             self._response_active = True
             self._response_audio_bytes = 0
+            self._cancel_idle()
+            log.info("grok: response started")
         elif etype in ("response.output_audio.delta", "response.audio.delta"):
             audio = base64.b64decode(ev.get("delta") or ev.get("audio") or "")
             if audio:
@@ -327,16 +354,23 @@ class GrokVoiceSession:
                 self.speaker.write(audio)
         elif etype == "input_audio_buffer.speech_started":
             await self._on_barge_in()
+        elif etype == "input_audio_buffer.speech_stopped":
+            self._visitor_speaking = False
+            log.info("visitor stopped speaking")
+            self._arm_idle()
         elif etype in ("conversation.item.input_audio_transcription.completed",
                        "conversation.item.input_audio_transcription.updated"):
             text = ev.get("transcript") or ev.get("text") or ""
             if text.strip():
                 self.transcript.set("visitor", self._key(ev, "item_id"), text.strip())
+                if etype.endswith(".completed"):
+                    log.info("visitor said: %s", _clip(text))
         elif etype in ("response.output_audio_transcript.delta", "response.audio_transcript.delta"):
             self.transcript.append("assistant", self._key(ev, "item_id", "response_id"), ev.get("delta") or "")
         elif etype in ("response.output_audio_transcript.done", "response.audio_transcript.done"):
             if ev.get("transcript"):
                 self.transcript.set("assistant", self._key(ev, "item_id", "response_id"), ev["transcript"].strip())
+                log.info("%s said: %s", self.cfg.doorman_alias, _clip(ev["transcript"]))
         elif etype == "response.function_call_arguments.done":
             await self._on_function_call(ev)
         elif etype == "response.done":
@@ -346,11 +380,56 @@ class GrokVoiceSession:
 
     async def _on_barge_in(self) -> None:
         self._visitor_spoke = True
+        self._visitor_speaking = True
+        self._nudges = 0
+        self._cancel_idle()
         dropped = self.speaker.clear()
-        if dropped:
-            log.info("barge-in: dropped %d queued bytes (%.0f ms)", dropped, dropped / 8.0)
+        log.info("visitor started speaking (queued speaker audio dropped: %.0f ms, response active: %s)",
+                 dropped / 8.0, self._response_active)
         if self._response_active:
             await self._send({"type": "response.cancel"})
+
+    # ------------------------------------------------------------------ silence handling
+    def _cancel_idle(self) -> None:
+        task, self._idle_task = self._idle_task, None
+        if task is not None and task is not asyncio.current_task():
+            task.cancel()
+
+    def _arm_idle(self) -> None:
+        """Start the 'visitor went quiet' timer once Grok has finished speaking and nobody is talking."""
+        self._cancel_idle()
+        if (self.cfg.idle_timeout_ms <= 0 or self._done.is_set() or self._hangup_pending
+                or self._visitor_speaking or self._finish_task is not None or self._ws is None):
+            return
+        self._idle_task = asyncio.create_task(self._idle_watch(), name="grok-idle")
+
+    async def _idle_watch(self) -> None:
+        await self.speaker.drain(self._drain_timeout)  # Grok's audio is sent faster than real time; wait for it to play
+        await self._sleep(self.cfg.idle_timeout_ms / 1000.0)
+        if self._done.is_set() or self._hangup_pending or self._response_active or self._visitor_speaking:
+            return
+        self._nudges += 1
+        if not self._visitor_spoke:
+            log.info("visitor silent for %.0fs; gentle prompt", self.cfg.idle_timeout_ms / 1000.0)
+            instructions = (
+                "The visitor has not said anything yet. Say once, gently and briefly, something like: "
+                "'Hello? I'm here if you'd like to leave a message for Mike.' Do not repeat your greeting."
+            )
+        elif self._nudges >= 3 and not self._wrapup_requested:
+            self._wrapup_requested = True
+            log.info("visitor went quiet; asking Grok to wrap up")
+            instructions = (
+                "The visitor has gone quiet. Thank them warmly, say a short goodbye, and call "
+                "log_visitor_message with what you have. Do not repeat your greeting."
+            )
+        else:
+            log.info("visitor went quiet; gentle check-in")
+            instructions = (
+                "The visitor has gone quiet. Say one short, fresh sentence that fits the conversation so far "
+                "(for example, ask if there is anything else to pass along to Mike). "
+                "Do not repeat your greeting or anything you already said."
+            )
+        await self._cue(instructions)
 
     async def _on_function_call(self, ev: Dict[str, Any]) -> None:
         name = ev.get("name")
@@ -382,11 +461,14 @@ class GrokVoiceSession:
     async def _on_response_done(self) -> None:
         self._response_active = False
         self._responses_done += 1
+        log.info("grok: response done")
         if self._hangup_pending:
             await self._maybe_conclude()
         elif not self._visitor_spoke and self._responses_done >= self._max_unanswered:
             log.info("visitor never answered; ending the call")
             self._begin_finish("no_response")
+        else:
+            self._arm_idle()
 
     async def _maybe_conclude(self) -> None:
         if self._finish_task is not None:
@@ -396,10 +478,7 @@ class GrokVoiceSession:
             return
         self._farewell_requested = True
         log.info("tool call arrived without a spoken goodbye; asking for one")
-        await self._send({
-            "type": "response.create",
-            "response": {"instructions": "Say a brief, warm goodbye to the visitor now. Do not call any tools."},
-        })
+        await self._cue("Say a brief, warm goodbye to the visitor now. Do not call any tools.")
 
     async def _on_error(self, ev: Dict[str, Any]) -> None:
         err = ev.get("error") or {}
