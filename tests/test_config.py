@@ -195,8 +195,9 @@ def test_prompt_never_restarts_the_greeting_and_keeps_context():
 
 def test_prompt_handles_a_visitor_claiming_to_be_mike_without_granting_anything():
     low = PROMPT.lower()
-    assert "# if the visitor says they are mike" in low
-    assert "cannot verify" in low and "make a note that you stopped by" in low
+    assert "# if the visitor says their name is mike" in low
+    assert "thanks, mike." in low
+    assert "never say you can't confirm or verify" in low
     assert "do not repeat the fixed line" in low
     assert "unverified" in low
     never = " ".join(l for l in PROMPT.splitlines() if l.startswith("- NEVER")).lower()
